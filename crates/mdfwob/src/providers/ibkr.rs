@@ -289,9 +289,18 @@ impl IbkrProvider {
 /// client (and its notice broadcaster) is dropped — i.e. on provider drop or client replacement.
 fn connect_client(config: &IbkrConfig, connectivity: &Arc<AtomicU64>) -> Result<Client> {
     let connection_url = format!("{}:{}", config.host, config.port);
+    // ibapi reconnects a dropped socket on its own, but by default gives up after 20 attempts
+    // (~7.5 min) and shuts the client down. Before ibapi 5.8 a given-up client refused every
+    // request with `ConnectionReset`, the same error as a reconnect still in progress, so
+    // `classify_recovery` retried a dead client forever: a gateway down for days never recovered
+    // even once it was back. 5.8 reports `ConnectionFailed` instead, which routes to a client
+    // rebuild, but retrying forever keeps ibapi the single reconnector (no client churn every
+    // retry) for as long as the downloader wants it. `reconnect_timeout_seconds` stays the one
+    // budget, and dropping the provider ends the backoff.
     let (client, notices) = Client::builder()
         .address(connection_url.clone())
         .client_id(config.client_id)
+        .reconnect_forever()
         .connect_with_notice_stream()
         .with_context(|| {
             format!(
