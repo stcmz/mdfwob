@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "mdfwob"
-version = "1.17.0"
+version = "1.17.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "mdfwob-core"
-version = "1.17.0"
+version = "1.17.1"
 dependencies = [
  "anyhow",
  "font8x8",
