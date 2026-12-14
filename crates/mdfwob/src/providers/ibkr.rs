@@ -4,12 +4,13 @@ use std::{
     sync::{
         Arc, Mutex, Once, RwLock,
         atomic::{AtomicU64, Ordering},
+        mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
-use ibapi::subscriptions::SubscriptionItem;
+use ibapi::notices::NoticeEvent;
 use time::OffsetDateTime;
 use tracing::warn;
 
@@ -26,46 +27,44 @@ type Client = ibapi::client::blocking::Client;
 /// wait is asleep the whole time (no busy polling) and returns immediately when data arrives.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Guards for the two lossy cases in [`tick_size`], so a download of a billion ticks logs each
-/// condition once instead of once per trade.
+/// How far past the stall window ibapi's own one-shot deadline sits; see `connect_client`.
+const ONE_SHOT_GRACE: Duration = Duration::from_secs(30);
+
+/// The configured stall window; `None` when stall detection is off (`stall_timeout_seconds = 0`).
+fn stall_timeout(config: &IbkrConfig) -> Option<Duration> {
+    match config.stall_timeout_seconds {
+        0 => None,
+        seconds => Some(Duration::from_secs(seconds)),
+    }
+}
+
+/// Guards the lossy case in [`tick_size`], so a download of a billion ticks logs it once instead
+/// of once per trade.
 static FRACTIONAL_SIZE_WARNED: Once = Once::new();
-static ABSENT_SIZE_WARNED: Once = Once::new();
 
 /// Narrows a TWS trade size to the `i32` the tick schema stores.
 ///
-/// IBKR models sizes as decimals on the wire and ibapi 4 surfaces that faithfully as
-/// `Option<f64>`, where `None` means the field was absent and `Some(0.0)` is a real zero. The
-/// FWOB tick frame stores a whole `size: i32`, so neither a fractional nor an absent size can
-/// round-trip. Whole-share equities — everything this archive holds — are unaffected, but crypto
-/// and some non-equity instruments do trade fractional quantities, and ibapi 3 silently truncated
-/// those to zero. Rounding rather than truncating keeps a 0.5 lot from vanishing, and each lossy
-/// case warns once so the loss is visible without flooding the log.
-fn tick_size(symbol: &str, size: Option<f64>) -> i32 {
-    match size {
-        // The overwhelmingly common path: a whole number of shares.
-        Some(value) if value.fract() == 0.0 => value as i32,
-        Some(value) => {
-            FRACTIONAL_SIZE_WARNED.call_once(|| {
-                warn!(
-                    symbol,
-                    size = value,
-                    "TWS reported a fractional trade size; the tick schema stores whole units, so \
-                     sizes are rounded to the nearest integer. Further occurrences are not logged."
-                );
-            });
-            value.round() as i32
-        }
-        None => {
-            ABSENT_SIZE_WARNED.call_once(|| {
-                warn!(
-                    symbol,
-                    "TWS reported a trade with no size; recording it as 0. Further occurrences \
-                     are not logged."
-                );
-            });
-            0
-        }
+/// IBKR models sizes as decimals on the wire, and ibapi surfaces them as `f64` (since ibapi 6 a
+/// trade TWS sends without a size reads as `0.0`; every trade tick probed carries one). The FWOB
+/// tick frame stores a whole `size: i32`, so a fractional size can't round-trip. Whole-share
+/// equities — everything this archive holds — are unaffected, but crypto and some non-equity
+/// instruments do trade fractional quantities, and ibapi 3 silently truncated those to zero.
+/// Rounding rather than truncating keeps a 0.5 lot from vanishing, and the loss warns once so it
+/// is visible without flooding the log.
+fn tick_size(symbol: &str, size: f64) -> i32 {
+    // The overwhelmingly common path: a whole number of shares.
+    if size.fract() == 0.0 {
+        return size as i32;
     }
+    FRACTIONAL_SIZE_WARNED.call_once(|| {
+        warn!(
+            symbol,
+            size,
+            "TWS reported a fractional trade size; the tick schema stores whole units, so sizes \
+             are rounded to the nearest integer. Further occurrences are not logged."
+        );
+    });
+    size.round() as i32
 }
 
 /// True for IBKR "connectivity restored" system codes (1101 = restored, data lost; 1102 =
@@ -109,11 +108,13 @@ impl<T> ClientSlot<T> {
         (Arc::clone(&state.value), state.generation)
     }
 
+    /// Replaces the value if it is still at `observed_generation`, returning the value it
+    /// replaced (`None` when another caller already did).
     fn replace_if_generation(
         &self,
         observed_generation: u64,
         connect: impl FnOnce() -> Result<T>,
-    ) -> Result<()> {
+    ) -> Result<Option<Arc<T>>> {
         let _gate = self
             .reconnect_gate
             .lock()
@@ -125,16 +126,17 @@ impl<T> ClientSlot<T> {
             .generation
             != observed_generation
         {
-            return Ok(());
+            return Ok(None);
         }
 
         let replacement = connect()?;
         let mut state = self.state.write().expect("IBKR client slot poisoned");
         if state.generation == observed_generation {
-            state.value = Arc::new(replacement);
+            let replaced = std::mem::replace(&mut state.value, Arc::new(replacement));
             state.generation = state.generation.wrapping_add(1);
+            return Ok(Some(replaced));
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -214,9 +216,19 @@ fn classify_recovery(error: &anyhow::Error) -> Option<RecoveryAction> {
         .chain()
         .find_map(|cause| cause.downcast_ref::<IbkrRequestError>())?;
     match &request.failure {
-        IbkrFailure::Ibapi(ibapi::Error::ConnectionReset) | IbkrFailure::Orphaned => {
-            Some(RecoveryAction::Retry)
-        }
+        // `ConnectionReset`: the socket dropped under a request in flight. `Reconnecting`: ibapi
+        // refused the request unsent because it is reconnecting that socket. Either way ibapi
+        // brings the same client back, so retry on it rather than build a second one.
+        // `UnexpectedEndOfStream` is the reply cut off by that drop.
+        IbkrFailure::Ibapi(
+            ibapi::Error::ConnectionReset
+            | ibapi::Error::Reconnecting
+            | ibapi::Error::UnexpectedEndOfStream,
+        )
+        | IbkrFailure::Orphaned => Some(RecoveryAction::Retry),
+        // ibapi's own deadline for a one-shot (`one_shot_timeout`, set a little past the stall
+        // window) fired before ours: the same wedged request as `Stalled`, recovered the same way.
+        IbkrFailure::Ibapi(ibapi::Error::Timeout) => Some(RecoveryAction::Retry),
         // A competing-session takeover (10187) is transient and clears when the other session
         // ends. Retry from the unchanged cursor — without rebuilding the client — instead of
         // abandoning the symbol, so a brief login elsewhere no longer fails the whole run.
@@ -268,10 +280,7 @@ impl IbkrProvider {
             config: config.clone(),
             clients: ClientSlot::new(client),
             connectivity,
-            stall_timeout: match config.stall_timeout_seconds {
-                0 => None,
-                seconds => Some(Duration::from_secs(seconds)),
-            },
+            stall_timeout: stall_timeout(config),
         })
     }
 
@@ -297,24 +306,37 @@ fn connect_client(config: &IbkrConfig, connectivity: &Arc<AtomicU64>) -> Result<
     // rebuild, but retrying forever keeps ibapi the single reconnector (no client churn every
     // retry) for as long as the downloader wants it. `reconnect_timeout_seconds` stays the one
     // budget, and dropping the provider ends the backoff.
-    let (client, notices) = Client::builder()
+    let builder = Client::builder()
         .address(connection_url.clone())
         .client_id(config.client_id)
-        .reconnect_forever()
-        .connect_with_notice_stream()
-        .with_context(|| {
-            format!(
-                "failed to connect to IBKR at {connection_url} (client_id {})",
-                config.client_id
-            )
-        })?;
+        .reconnect_forever();
+    // ibapi 6's blocking historical-ticks call can't be cancelled from another thread, so a
+    // request the downloader gave up on (stalled, orphaned or canceled; see
+    // `historical_trade_ticks`) runs on until ibapi's one-shot deadline cancels it at TWS. Set
+    // that deadline a little past the stall window, so the abandoned request ends soon after our
+    // own stall check fires and our check, with its clearer log, normally wins. With stall
+    // detection off the request may take as long as TWS needs, as before.
+    let builder = match stall_timeout(config) {
+        Some(stall) => builder.one_shot_timeout(stall + ONE_SHOT_GRACE),
+        None => builder.no_one_shot_timeout(),
+    };
+    let (client, notices) = builder.connect_with_notice_stream().with_context(|| {
+        format!(
+            "failed to connect to IBKR at {connection_url} (client_id {})",
+            config.client_id
+        )
+    })?;
 
     let epoch = Arc::clone(connectivity);
     std::thread::Builder::new()
         .name("ibkr-connectivity-watch".to_owned())
         .spawn(move || {
-            while let Some(notice) = notices.next() {
-                if is_connectivity_restore(notice.code) {
+            // A socket reconnect (`NoticeEvent::Gap`) doesn't bump the epoch: ibapi resends the
+            // historical requests that were in flight on the new socket itself.
+            while let Some(event) = notices.next() {
+                if let NoticeEvent::Notice(notice) = event
+                    && is_connectivity_restore(notice.code)
+                {
                     epoch.fetch_add(1, Ordering::SeqCst);
                 }
             }
@@ -351,77 +373,91 @@ impl MarketDataProvider for IbkrProvider {
         let (client, generation) = self.clients.snapshot();
         let start_epoch = self.connectivity.load(Ordering::SeqCst);
         let ib_contract = ibkr_contract(contract);
-        let subscription = client
-            .historical_ticks(&ib_contract, max_ticks)
-            .starting(start)
-            .trading_hours(trading_hours(use_rth))
-            .trade()
-            .map_err(|error| Self::request_error(IbkrFailure::Ibapi(error), generation))
-            .with_context(|| format!("historical tick request failed for {}", contract.symbol))?;
+        let count = usize::try_from(max_ticks)
+            .ok()
+            .filter(|count| (1..=1000).contains(count))
+            .with_context(|| format!("tick count {max_ticks} is outside IBKR's 1 to 1000"))?;
 
-        let mut out = Vec::new();
-        // Last time the request made progress (received any message). A request that produces
-        // nothing for `self.stall_timeout` is wedged and must be reconnected rather than waited
-        // on forever; the timer resets on every data tick or notice.
-        let mut last_progress = Instant::now();
-        loop {
-            let started = Instant::now();
-            match subscription.next_timeout(POLL_INTERVAL) {
-                Some(Ok(SubscriptionItem::Data(tick))) => {
-                    last_progress = Instant::now();
-                    out.push(ProviderTick {
-                        timestamp: tick.timestamp,
-                        price: tick.price,
-                        size: tick_size(&contract.symbol, tick.size),
-                    });
+        // ibapi 6 answers a historical-ticks request in one blocking call that no other thread
+        // can cancel. Run it on its own thread and wait here in short slices, so cancellation,
+        // a connectivity restore that orphaned the request, and a stall are still noticed within
+        // a second. A request given up on is left to finish on its own: its reply is dropped, and
+        // ibapi's one-shot deadline (see `connect_client`) or the client's disconnect (on
+        // replacement or provider drop) ends it.
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let request_client = Arc::clone(&client);
+        let use_rth = trading_hours(use_rth);
+        std::thread::Builder::new()
+            .name("ibkr-historical-ticks".to_owned())
+            .spawn(move || {
+                let reply = request_client
+                    .historical_ticks(&ib_contract)
+                    .starting(start)
+                    .count(count)
+                    .trading_hours(use_rth)
+                    .last();
+                // The receiver is gone when the downloader gave up on this request.
+                let _ = reply_tx.send(reply);
+            })
+            .context("failed to spawn an IBKR historical ticks request")?;
+
+        // TWS sends a historical-ticks reply in one frame, so there is no progress to watch
+        // before it lands: the stall window runs from the request.
+        let requested = Instant::now();
+        let ticks = loop {
+            match reply_rx.recv_timeout(POLL_INTERVAL) {
+                Ok(reply) => {
+                    break reply
+                        .map_err(|error| Self::request_error(IbkrFailure::Ibapi(error), generation))
+                        .with_context(|| {
+                            format!("historical tick request failed for {}", contract.symbol)
+                        })?;
                 }
-                Some(Ok(SubscriptionItem::Notice(notice))) => {
-                    last_progress = Instant::now();
-                    warn!(client_id = self.config.client_id, generation, symbol = %contract.symbol, %notice, "IBKR notice during historical tick request");
+                Err(RecvTimeoutError::Disconnected) => {
+                    anyhow::bail!(
+                        "the IBKR historical ticks request for {} ended without a reply",
+                        contract.symbol
+                    );
                 }
-                Some(Err(error)) => {
-                    return Err(Self::request_error(IbkrFailure::Ibapi(error), generation));
-                }
-                None => {
-                    // ibapi returns `None` immediately once the stream is done/ended (its
-                    // `next_helper` short-circuits before blocking), so a fast `None` means the
-                    // request completed; a `None` after the full interval means no message
-                    // arrived this tick.
-                    if started.elapsed() < POLL_INTERVAL / 2 {
-                        break;
-                    }
-                    if cancel.is_canceled() {
-                        return Err(Self::request_error(IbkrFailure::Canceled, generation));
-                    }
-                    if self.connectivity.load(Ordering::SeqCst) != start_epoch {
-                        return Err(Self::request_error(IbkrFailure::Orphaned, generation));
-                    }
-                    // A request that has produced nothing for the whole stall window is wedged
-                    // (e.g. TWS lost its IBKR-server link to a competing session) without any
-                    // socket error or restore notice to wake us. Force a reconnect instead of
-                    // hanging until the process is restarted. Skipped when stall detection is
-                    // disabled (`stall_timeout` is `None`).
-                    if let Some(stall_timeout) = self.stall_timeout
-                        && last_progress.elapsed() >= stall_timeout
-                    {
-                        warn!(
-                            client_id = self.config.client_id,
-                            generation,
-                            symbol = %contract.symbol,
-                            stall_seconds = stall_timeout.as_secs(),
-                            "historical request stalled; recovering on the existing client"
-                        );
-                        return Err(Self::request_error(
-                            IbkrFailure::Stalled(stall_timeout.as_secs()),
-                            generation,
-                        ));
-                    }
-                    // Otherwise the connection is healthy and the request is merely slow: keep
-                    // waiting rather than re-issuing a still-valid request.
-                }
+                Err(RecvTimeoutError::Timeout) => {}
             }
-        }
-        Ok(out)
+            if cancel.is_canceled() {
+                return Err(Self::request_error(IbkrFailure::Canceled, generation));
+            }
+            if self.connectivity.load(Ordering::SeqCst) != start_epoch {
+                return Err(Self::request_error(IbkrFailure::Orphaned, generation));
+            }
+            // A request with no reply for the whole stall window is wedged (e.g. TWS lost its
+            // IBKR-server link to a competing session) without any socket error or restore
+            // notice to wake us. Recover instead of hanging until the process is restarted.
+            // Skipped when stall detection is disabled (`stall_timeout` is `None`).
+            if let Some(stall_timeout) = self.stall_timeout
+                && requested.elapsed() >= stall_timeout
+            {
+                warn!(
+                    client_id = self.config.client_id,
+                    generation,
+                    symbol = %contract.symbol,
+                    stall_seconds = stall_timeout.as_secs(),
+                    "historical request stalled; recovering on the existing client"
+                );
+                return Err(Self::request_error(
+                    IbkrFailure::Stalled(stall_timeout.as_secs()),
+                    generation,
+                ));
+            }
+            // Otherwise the connection is healthy and the request is merely slow: keep waiting
+            // rather than re-issuing a still-valid request.
+        };
+
+        Ok(ticks
+            .into_iter()
+            .map(|tick| ProviderTick {
+                timestamp: tick.time,
+                price: tick.price,
+                size: tick_size(&contract.symbol, tick.size),
+            })
+            .collect())
     }
 
     fn recovery_action(&self, error: &anyhow::Error) -> Option<RecoveryAction> {
@@ -429,9 +465,23 @@ impl MarketDataProvider for IbkrProvider {
     }
 
     fn reconnect(&self, generation: u64) -> Result<()> {
-        self.clients.replace_if_generation(generation, || {
+        let replaced = self.clients.replace_if_generation(generation, || {
             connect_client(&self.config, &self.connectivity)
-        })
+        })?;
+        // Shut the replaced client down now rather than when its last `Arc` drops: a request
+        // thread the downloader gave up on may hold one until its reply or deadline.
+        if let Some(old) = replaced {
+            old.disconnect();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for IbkrProvider {
+    /// Shuts the client down when the downloader is done with it, which also ends any request
+    /// thread still waiting on it (they hold their own `Arc`, so dropping ours alone would not).
+    fn drop(&mut self) {
+        self.clients.snapshot().0.disconnect();
     }
 }
 
@@ -539,33 +589,47 @@ mod tests {
     #[test]
     fn tick_size_narrows_tws_sizes_to_the_stored_schema() {
         // The equities path: whole share counts survive exactly, including a real zero.
-        assert_eq!(tick_size("AAPL", Some(100.0)), 100);
-        assert_eq!(tick_size("AAPL", Some(0.0)), 0);
-        assert_eq!(tick_size("AAPL", Some(1.0)), 1);
+        assert_eq!(tick_size("AAPL", 100.0), 100);
+        assert_eq!(tick_size("AAPL", 0.0), 0);
+        assert_eq!(tick_size("AAPL", 1.0), 1);
 
         // Fractional sizes round to nearest rather than truncating toward zero, so a half lot
         // records as 1 instead of vanishing the way ibapi 3 truncated it.
-        assert_eq!(tick_size("BTC", Some(0.5)), 1);
-        assert_eq!(tick_size("BTC", Some(0.4)), 0);
-        assert_eq!(tick_size("BTC", Some(2.5)), 3);
-        assert_eq!(tick_size("BTC", Some(-0.5)), -1);
-
-        // An absent size is not a zero-size trade, but the schema has no way to say so.
-        assert_eq!(tick_size("AAPL", None), 0);
+        assert_eq!(tick_size("BTC", 0.5), 1);
+        assert_eq!(tick_size("BTC", 0.4), 0);
+        assert_eq!(tick_size("BTC", 2.5), 3);
+        assert_eq!(tick_size("BTC", -0.5), -1);
 
         // Float-to-int casts saturate in Rust, so an absurd size clamps instead of wrapping into
         // a negative volume.
-        assert_eq!(tick_size("AAPL", Some(f64::MAX)), i32::MAX);
-        assert_eq!(tick_size("AAPL", Some(f64::MIN)), i32::MIN);
+        assert_eq!(tick_size("AAPL", f64::MAX), i32::MAX);
+        assert_eq!(tick_size("AAPL", f64::MIN), i32::MIN);
     }
+
+    /// ibapi 6 refuses a request made while it reconnects with `Reconnecting` (5.x said
+    /// `ConnectionReset`), ends a reply the drop cut off with `UnexpectedEndOfStream`, and
+    /// times out a wedged one-shot with `Timeout`. All three retry on the same client: ibapi
+    /// does the reconnecting, and building a second client would only collide on the client id.
+    #[test]
+    fn ibapi_6_reconnect_and_deadline_errors_retry_on_the_same_client() {
+        for error in [
+            ibapi::Error::Reconnecting,
+            ibapi::Error::UnexpectedEndOfStream,
+            ibapi::Error::Timeout,
+        ] {
+            let request = IbkrProvider::request_error(IbkrFailure::Ibapi(error), 1);
+            assert_eq!(classify_recovery(&request), Some(RecoveryAction::Retry));
+        }
+    }
+
     /// Builds a minimal TWS notice for classification tests (no wire timestamp or reject JSON).
-    fn notice(code: i32, message: &str) -> ibapi::Notice {
-        ibapi::Notice {
+    fn notice(code: i32, message: &str) -> ibapi::notices::Notice {
+        ibapi::notices::Notice {
             code,
             message: message.to_owned(),
             request_id: None,
             error_time: None,
-            advanced_order_reject_json: String::new(),
+            advanced_order_reject_json: None,
         }
     }
 

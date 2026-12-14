@@ -776,13 +776,20 @@ pub(crate) fn ibkr_contract(contract: &StockContract) -> ibapi::contracts::Contr
                 OptionRight::Call => ibapi::contracts::OptionRight::Call,
                 OptionRight::Put => ibapi::contracts::OptionRight::Put,
             };
+            // `validate_option` rejects an expiration or multiplier these can't parse, and every
+            // option contract passes it before it reaches a provider.
+            let expiration = option
+                .expiration
+                .parse::<ibapi::contracts::ExpirationDate>()
+                .expect("option expiration is validated as YYYYMMDD");
             let mut contract = ibapi::contracts::Contract::option(
                 contract.symbol.as_str(),
-                option.expiration.as_str(),
+                expiration,
                 option.strike,
                 right,
             );
-            contract.multiplier = option.multiplier.clone();
+            contract.multiplier =
+                Some(parse_multiplier(&option.multiplier).expect("option multiplier is validated"));
             if let Some(trading_class) = &option.trading_class {
                 contract.trading_class = trading_class.clone();
             }
@@ -805,9 +812,15 @@ fn validate_option(option: &OptionContractConfig) -> Result<()> {
     if option.symbol.trim().is_empty() {
         bail!("option symbol must not be empty");
     }
-    if option.expiration.len() != 8 || !option.expiration.bytes().all(|byte| byte.is_ascii_digit())
+    if option
+        .expiration
+        .parse::<ibapi::contracts::ExpirationDate>()
+        .is_err()
     {
-        bail!("option expiration must use YYYYMMDD: {}", option.expiration);
+        bail!(
+            "option expiration must be a real date as YYYYMMDD: {}",
+            option.expiration
+        );
     }
     if !option.strike.is_finite() || option.strike <= 0.0 {
         bail!(
@@ -815,10 +828,22 @@ fn validate_option(option: &OptionContractConfig) -> Result<()> {
             option.symbol
         );
     }
-    if option.multiplier.trim().is_empty() {
-        bail!("option multiplier must not be empty for {}", option.symbol);
+    if parse_multiplier(&option.multiplier).is_none() {
+        bail!(
+            "option multiplier must be a positive number for {}: {:?}",
+            option.symbol,
+            option.multiplier
+        );
     }
     Ok(())
+}
+
+/// An option multiplier from config text (`"100"`) as the positive finite number ibapi sends.
+fn parse_multiplier(text: &str) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
 }
 
 pub(crate) fn trading_hours(use_rth: bool) -> ibapi::market_data::TradingHours {
@@ -1936,11 +1961,17 @@ mod tests {
         let ibkr = ibkr_contract(&contract);
 
         assert_eq!(contract.output_title(), "MSFT_20260717_C_450");
-        assert_eq!(ibkr.security_type, ibapi::contracts::SecurityType::Option);
-        assert_eq!(ibkr.last_trade_date_or_contract_month, "20260717");
-        assert_eq!(ibkr.strike, 450.0);
+        assert_eq!(
+            ibkr.security_type,
+            Some(ibapi::contracts::SecurityType::Option)
+        );
+        assert_eq!(
+            ibkr.last_trade_date_or_contract_month,
+            Some("20260717".parse().unwrap())
+        );
+        assert_eq!(ibkr.strike, Some(450.0));
         assert_eq!(ibkr.right, Some(ibapi::contracts::OptionRight::Call));
-        assert_eq!(ibkr.multiplier, "100");
+        assert_eq!(ibkr.multiplier, Some(100.0));
         assert_eq!(ibkr.trading_class, "MSFT");
     }
 
