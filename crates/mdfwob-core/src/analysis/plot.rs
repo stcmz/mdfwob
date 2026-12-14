@@ -975,7 +975,7 @@ fn select_nonoverlapping(boxes: &[(i32, i32)], min_gap: i32) -> Vec<usize> {
 fn ymd(t: i64) -> (i16, i8, i8) {
     match Timestamp::from_second(t) {
         Ok(ts) => {
-            let z = ts.to_zoned(TimeZone::UTC);
+            let z = ts.to_zoned_datetime(TimeZone::UTC);
             (z.year(), z.month(), z.day())
         }
         Err(_) => (1970, 1, 1),
@@ -985,7 +985,10 @@ fn ymd(t: i64) -> (i16, i8, i8) {
 /// Formats a UTC epoch second with a jiff `strftime` pattern.
 fn strf(t: i64, fmt: &str) -> String {
     match Timestamp::from_second(t) {
-        Ok(ts) => ts.to_zoned(TimeZone::UTC).strftime(fmt).to_string(),
+        Ok(ts) => ts
+            .to_zoned_datetime(TimeZone::UTC)
+            .strftime(fmt)
+            .to_string(),
         Err(_) => String::new(),
     }
 }
@@ -1251,7 +1254,7 @@ mod tests {
 
     fn epoch(y: i16, m: i8, d: i8) -> u32 {
         jiff::civil::date(y, m, d)
-            .to_zoned(jiff::tz::TimeZone::UTC)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .unwrap()
             .timestamp()
             .as_second() as u32

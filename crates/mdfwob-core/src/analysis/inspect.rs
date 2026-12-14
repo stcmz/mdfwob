@@ -205,7 +205,7 @@ fn granularity_label(min_delta: u32) -> String {
 fn minute_of_day(epoch: u32, tz: &TimeZone) -> Option<i32> {
     let zoned = Timestamp::from_second(i64::from(epoch))
         .ok()?
-        .to_zoned(tz.clone());
+        .to_zoned_datetime(tz.clone());
     Some(i32::from(zoned.hour()) * 60 + i32::from(zoned.minute()))
 }
 
@@ -415,7 +415,7 @@ fn local_date(epoch: u32, tz: &TimeZone) -> Option<Date> {
     Some(
         Timestamp::from_second(i64::from(epoch))
             .ok()?
-            .to_zoned(tz.clone())
+            .to_zoned_datetime(tz.clone())
             .date(),
     )
 }
@@ -423,7 +423,13 @@ fn local_date(epoch: u32, tz: &TimeZone) -> Option<Date> {
 /// The instant `date` begins in `tz`. On the rare zone whose DST shift skips midnight, that is the
 /// first valid instant of the day.
 fn local_midnight(date: Date, tz: &TimeZone) -> Option<u32> {
-    u32::try_from(date.to_zoned(tz.clone()).ok()?.timestamp().as_second()).ok()
+    u32::try_from(
+        date.to_zoned_datetime(tz.clone())
+            .ok()?
+            .timestamp()
+            .as_second(),
+    )
+    .ok()
 }
 
 /// The smallest positive gap between consecutive times, if any.
@@ -757,7 +763,7 @@ mod tests {
     /// The epoch of `day` at `hour:minute` New York time.
     fn ny(day: Date, hour: i8, minute: i8) -> u32 {
         let tz = TimeZone::get("America/New_York").unwrap();
-        let zoned = day.at(hour, minute, 0, 0).to_zoned(tz).unwrap();
+        let zoned = day.at(hour, minute, 0, 0).to_zoned_datetime(tz).unwrap();
         u32::try_from(zoned.timestamp().as_second()).unwrap()
     }
 

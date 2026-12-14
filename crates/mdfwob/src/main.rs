@@ -16,7 +16,7 @@ impl FormatTime for LocalTimer {
         write!(
             w,
             "{}",
-            jiff::Zoned::now().strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
+            jiff::ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
         )
     }
 }

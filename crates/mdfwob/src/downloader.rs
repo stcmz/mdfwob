@@ -664,12 +664,12 @@ fn next_day_start(cursor: OffsetDateTime, tz: &TimeZone) -> Result<OffsetDateTim
     let timestamp = jiff::Timestamp::from_second(cursor.unix_timestamp())
         .context("cursor timestamp is out of range")?;
     let next_date = timestamp
-        .to_zoned(tz.clone())
+        .to_zoned_datetime(tz.clone())
         .date()
         .tomorrow()
         .context("date overflow while advancing past an empty day")?;
     let start = next_date
-        .to_zoned(tz.clone())
+        .to_zoned_datetime(tz.clone())
         .context("next local day has no valid start instant")?;
     OffsetDateTime::from_unix_timestamp(start.timestamp().as_second())
         .context("next day start is out of range")
@@ -680,7 +680,7 @@ fn next_day_start(cursor: OffsetDateTime, tz: &TimeZone) -> Result<OffsetDateTim
 fn fmt_in_tz(instant: OffsetDateTime, tz: &TimeZone) -> String {
     match jiff::Timestamp::from_second(instant.unix_timestamp()) {
         Ok(timestamp) => timestamp
-            .to_zoned(tz.clone())
+            .to_zoned_datetime(tz.clone())
             .strftime("%Y-%m-%d %H:%M:%S %Z")
             .to_string(),
         Err(_) => instant.to_string(),

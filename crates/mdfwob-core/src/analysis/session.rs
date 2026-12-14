@@ -43,7 +43,7 @@ impl Session {
     /// plus a comparable local-day key (`year*10000 + month*100 + day`).
     fn local(&self, epoch: u32) -> Option<(i32, i64)> {
         let ts = Timestamp::from_second(i64::from(epoch)).ok()?;
-        let zoned = ts.to_zoned(self.tz.clone());
+        let zoned = ts.to_zoned_datetime(self.tz.clone());
         let minute_of_day = i32::from(zoned.hour()) * 60 + i32::from(zoned.minute());
         let day_key = i64::from(zoned.year()) * 10_000
             + i64::from(zoned.month()) * 100
@@ -102,17 +102,20 @@ impl Session {
     fn resolve_day(&self, epoch: u32) -> Option<(u32, u32, u32)> {
         let date = Timestamp::from_second(i64::from(epoch))
             .ok()?
-            .to_zoned(self.tz.clone())
+            .to_zoned_datetime(self.tz.clone())
             .date();
         let hour = i8::try_from(self.start_min / 60).ok()?;
         let minute = i8::try_from(self.start_min % 60).ok()?;
-        let day_start = date.to_zoned(self.tz.clone()).ok()?;
+        let day_start = date.to_zoned_datetime(self.tz.clone()).ok()?;
         let next_day = date
             .checked_add(1.day())
             .ok()?
-            .to_zoned(self.tz.clone())
+            .to_zoned_datetime(self.tz.clone())
             .ok()?;
-        let open = date.at(hour, minute, 0, 0).to_zoned(self.tz.clone()).ok()?;
+        let open = date
+            .at(hour, minute, 0, 0)
+            .to_zoned_datetime(self.tz.clone())
+            .ok()?;
         Some((
             u32::try_from(day_start.timestamp().as_second()).ok()?,
             u32::try_from(next_day.timestamp().as_second()).ok()?,

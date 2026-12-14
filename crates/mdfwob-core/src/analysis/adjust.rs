@@ -192,7 +192,7 @@ impl ActionTable {
                 )
             })?;
             let secs = date
-                .to_zoned(tz.clone())
+                .to_zoned_datetime(tz.clone())
                 .with_context(|| {
                     format!("{symbol}: ex-date {} is not a valid local time", spec.date)
                 })?
