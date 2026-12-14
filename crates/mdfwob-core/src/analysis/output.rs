@@ -379,7 +379,7 @@ fn csv_field(value: &str) -> String {
 fn fmt_dt(epoch: u32) -> String {
     match Timestamp::from_second(i64::from(epoch)) {
         Ok(ts) => ts
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
             .strftime("%Y-%m-%dT%H:%M:%SZ")
             .to_string(),
         Err(_) => epoch.to_string(),
@@ -392,7 +392,7 @@ fn fmt_dt(epoch: u32) -> String {
 pub fn format_epoch_tz(epoch: u32, tz: &TimeZone) -> String {
     match Timestamp::from_second(i64::from(epoch)) {
         Ok(ts) => ts
-            .to_zoned(tz.clone())
+            .to_zoned_datetime(tz.clone())
             .strftime("%Y-%m-%dT%H:%M:%S%:z")
             .to_string(),
         Err(_) => epoch.to_string(),

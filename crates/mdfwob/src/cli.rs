@@ -1929,12 +1929,12 @@ pub(crate) fn parse_time_bound(value: &str, is_end: bool, tz: &jiff::tz::TimeZon
         && let Ok(date) = value.parse::<civil::Date>()
     {
         let day = if is_end { date.tomorrow()? } else { date };
-        let secs = day.to_zoned(tz.clone())?.timestamp().as_second() - i64::from(is_end);
+        let secs = day.to_zoned_datetime(tz.clone())?.timestamp().as_second() - i64::from(is_end);
         return to_u32(secs);
     }
     // Local date-time without an offset: interpret in the exchange timezone.
     if let Ok(dt) = value.parse::<civil::DateTime>() {
-        return to_u32(dt.to_zoned(tz.clone())?.timestamp().as_second());
+        return to_u32(dt.to_zoned_datetime(tz.clone())?.timestamp().as_second());
     }
     bail!(
         "invalid date/time {value:?} (use YYYY-MM-DD, a local date-time, an RFC3339 instant, or a \

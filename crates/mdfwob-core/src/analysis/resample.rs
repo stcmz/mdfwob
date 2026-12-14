@@ -13,13 +13,13 @@ use crate::analysis::session::Session;
 /// the exchange timezone, so a trading day's extended-hours ticks that cross UTC midnight (e.g. US
 /// after-hours, which in winter ends at 20:00 ET = 01:00 UTC the next day) stay in the correct
 /// day's bar instead of bleeding into the next. **Sub-day** intervals are UTC-epoch aligned for
-/// [`BarClock::Utc`]/[`BarClock::Zoned`], but anchored to the trading-session open for
+/// [`BarClock::Utc`]/[`BarClock::ZonedDateTime`], but anchored to the trading-session open for
 /// [`BarClock::Session`] (what `bars`/`calc` use), so intraday bars start at 09:30/04:00 and tile
 /// the session.
 #[derive(Clone)]
 pub enum BarClock {
     Utc,
-    Zoned(TimeZone),
+    ZonedDateTime(TimeZone),
     /// Sub-day buckets anchored to the session **open** (e.g. 09:30) in the session timezone;
     /// day-and-larger buckets anchored to exchange-local midnight. Used by `bars`/`calc` so
     /// intraday bars start at the session open and tile the session.
@@ -29,13 +29,13 @@ pub enum BarClock {
 impl BarClock {
     /// Builds a zoned clock from an IANA timezone name.
     pub fn for_timezone(name: &str) -> anyhow::Result<Self> {
-        Ok(Self::Zoned(TimeZone::get(name)?))
+        Ok(Self::ZonedDateTime(TimeZone::get(name)?))
     }
 
     fn time_zone(&self) -> TimeZone {
         match self {
             BarClock::Utc => TimeZone::UTC,
-            BarClock::Zoned(tz) => tz.clone(),
+            BarClock::ZonedDateTime(tz) => tz.clone(),
             BarClock::Session(session) => session.time_zone(),
         }
     }
@@ -104,13 +104,19 @@ fn local_date(tz: &TimeZone, time: u32) -> Option<civil::Date> {
     Some(
         Timestamp::from_second(i64::from(time))
             .ok()?
-            .to_zoned(tz.clone())
+            .to_zoned_datetime(tz.clone())
             .date(),
     )
 }
 
 fn date_epoch(tz: &TimeZone, date: civil::Date) -> Option<u32> {
-    u32::try_from(date.to_zoned(tz.clone()).ok()?.timestamp().as_second()).ok()
+    u32::try_from(
+        date.to_zoned_datetime(tz.clone())
+            .ok()?
+            .timestamp()
+            .as_second(),
+    )
+    .ok()
 }
 
 /// UTC epoch of the start of the calendar bucket containing `time`.
@@ -663,7 +669,7 @@ mod tests {
     /// UTC epoch of a New York wall-clock instant.
     fn ny(year: i16, month: i8, day: i8, hour: i8, minute: i8) -> u32 {
         civil::datetime(year, month, day, hour, minute, 0, 0)
-            .to_zoned(TimeZone::get("America/New_York").unwrap())
+            .to_zoned_datetime(TimeZone::get("America/New_York").unwrap())
             .unwrap()
             .timestamp()
             .as_second() as u32
