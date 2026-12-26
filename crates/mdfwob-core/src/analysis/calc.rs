@@ -475,7 +475,7 @@ impl RollingSma {
         if self.buf.len() > self.period {
             self.sum -= self.buf.pop_front().expect("buffer is non-empty");
         }
-        (self.buf.len() == self.period).then(|| self.sum / self.period as f64)
+        (self.buf.len() == self.period).then_some(self.sum / self.period as f64)
     }
 }
 
