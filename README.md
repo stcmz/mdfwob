@@ -569,7 +569,7 @@ published `Cargo.lock`, add `--locked`.
 
 ## Build
 
-Rust 1.88 or newer is required.
+Rust 1.93 or newer is required. The `mdfwob-core` library alone needs 1.88.
 
 ```text
 cargo build --release

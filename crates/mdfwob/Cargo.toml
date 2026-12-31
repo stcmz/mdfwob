@@ -34,7 +34,7 @@ anyhow = "1.0"
 base64 = { version = "0.23", optional = true }
 clap = { version = "4.5", features = ["derive"] }
 ctrlc = "3.5"
-databento = "0.65.0"
+databento = "0.66.0"
 fs2 = "0.4"
 fwob = "1.14"
 fwob-core = "1.14"
@@ -44,9 +44,8 @@ ibapi = { version = "6.3", default-features = false, features = ["sync"] }
 # `mdfwob serve`: a named pipe on Windows, a Unix socket elsewhere.
 interprocess = "2.4"
 jiff = "1.1"
-# rmcp's MSRV sits exactly on this workspace's floor (1.88 as of 3.4), so a release that
-# raises it breaks us immediately. Despite the wording this once carried, `"3.1"` is `^3.1` --
-# any 3.x -- not a pin. The real guard is the `Rust 1.88` CI job, which checks the locked
+# `"3.1"` is `^3.1` -- any 3.x -- not a pin, so a release may raise rmcp's MSRV (1.88 as of
+# 3.4) past this program's floor. The guard is the `Rust 1.93` CI job, which checks the locked
 # graph at the floor and fails before such a bump can ship.
 rmcp = { version = "3.1", optional = true, default-features = false, features = [
     "server",

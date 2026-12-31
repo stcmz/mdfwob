@@ -575,9 +575,9 @@ dependencies = [
 
 [[package]]
 name = "databento"
-version = "0.65.1"
+version = "0.66.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddb935266fc307a6e90491aae630f93b910d41fb68828b8218e8d4bb2e61ee20"
+checksum = "30bdfe304eb1ffdfb1e16f058718e804a908844f4183e303f150523ab9484e6d"
 dependencies = [
  "async-compression",
  "bon",
@@ -598,9 +598,9 @@ dependencies = [
 
 [[package]]
 name = "dbn"
-version = "0.74.0"
+version = "0.79.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f40079b45a46eec4a7e96e6c1b9a530528d7878b13b32f47556181537a0ee3b"
+checksum = "cd2fa84c12d5c9c80e81350ccdb3fabb474f8ccd99f59166fba53c7d2509c814"
 dependencies = [
  "async-compression",
  "async-stream",
@@ -620,9 +620,9 @@ dependencies = [
 
 [[package]]
 name = "dbn-macros"
-version = "0.74.0"
+version = "0.79.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "268e6872893e1036475d764ebab29ec3acf021d0dfe7312cc2156c451817f4ae"
+checksum = "33a13e5ebe7190e0d17b57818712adc3ce36dee678a55fe48e5b4b68edb53cc6"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",

@@ -2,7 +2,8 @@
 name = "mdfwob-core"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# Lower than the program's, which needs more only for its databento client.
+rust-version = "1.88"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
