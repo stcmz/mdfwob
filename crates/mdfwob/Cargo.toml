@@ -18,7 +18,7 @@ winresource = "0.1"
 # The pipe's access list is a wide string.
 widestring = "1"
 # Keeps `serve start` from handing its own output pipe to the background process.
-windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation"] }
 
 [features]
 default = ["mcp"]
