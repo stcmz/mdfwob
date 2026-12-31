@@ -77,7 +77,7 @@ impl Default for IbkrConfig {
         Self {
             host: "127.0.0.1".into(),
             port: 4002,
-            client_id: 0,
+            client_id: 20,
             reconnect_timeout_seconds: -1,
             stall_timeout_seconds: 60,
         }

@@ -146,7 +146,7 @@ struct DownloadArgs {
     #[arg(long)]
     port: Option<u16>,
 
-    /// IB API client id. Defaults to 0.
+    /// IB API client id. Defaults to 20.
     #[arg(long)]
     client_id: Option<i32>,
 
