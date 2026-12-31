@@ -59,6 +59,9 @@ impl Cli {
             Command::Unsync(args) => args.run(),
             Command::Calc(args) => args.run(),
             Command::Plot(args) => args.run(),
+            Command::Quote(args) => args.run(),
+            Command::Stream(args) => args.run(),
+            Command::Serve(args) => args.run(),
             #[cfg(feature = "mcp")]
             Command::Mcp(args) => args.run(),
         }
@@ -87,6 +90,12 @@ enum Command {
     Calc(CalcArgs),
     /// Render OHLC bars as a candlestick chart (Sixel to the console, or a PNG file).
     Plot(PlotArgs),
+    /// Live quote snapshots from IBKR: stocks, options, futures and forex.
+    Quote(crate::live::QuoteArgs),
+    /// Print live trades, quotes or 5-second bars from IBKR until Ctrl+C.
+    Stream(crate::live::StreamArgs),
+    /// Hold one IBKR connection that `quote`, `stream` and `mcp --live` share.
+    Serve(crate::live::ServeArgs),
     /// Serve the read-only analysis commands to an LLM agent over MCP (JSON-RPC on stdio).
     #[cfg(feature = "mcp")]
     Mcp(crate::mcp::McpArgs),
@@ -305,7 +314,7 @@ impl DownloadArgs {
     }
 }
 
-fn split_config_target(items: Vec<String>) -> Result<(Option<PathBuf>, Vec<String>)> {
+pub(crate) fn split_config_target(items: Vec<String>) -> Result<(Option<PathBuf>, Vec<String>)> {
     let Some((first, rest)) = items.split_first() else {
         return Ok((None, Vec::new()));
     };

@@ -168,6 +168,42 @@ mdfwob download AAPL MSFT --output D:/MarketData
 mdfwob download SPCX --request-interval-ms 1000
 ```
 
+## Live data
+
+`quote`, `stream` and `serve` read live data from IB Gateway/TWS. None of them writes to the
+archive.
+
+```powershell
+mdfwob quote SPY EUR.USD ES.202703            # snapshots: table | csv | md | jsonl
+mdfwob stream ES.202703                       # every trade, until Ctrl+C
+mdfwob stream SPY EUR.USD quotes jsonl        # best bid and ask, on every change
+mdfwob stream SPY bars                        # 5-second OHLCV bars
+```
+
+| Symbol | Instrument |
+| --- | --- |
+| `AAPL`, `BRK.B` | Stock |
+| `EUR.USD` | Forex (quotes only; there are no trades to report) |
+| `ES.202703`, `ES.202703@CME` | Future: root, month (or full date), and the exchange if needed |
+| `AAPL270115C00200000` | Option: root, YYMMDD, C or P, strike x 1000 in 8 digits |
+
+Each kind needs its own IB market-data permission. IB allows trade feeds for only a few symbols at
+once; quotes and bars use market-data lines (about 100, shared by everything on the login).
+
+`mdfwob serve` holds one connection that `quote`, `stream` and `mdfwob mcp --live` then share, so
+two readers of one symbol use one line:
+
+```powershell
+mdfwob serve            # in this terminal, until Ctrl+C
+mdfwob serve start      # in the background, logging to ~/.mdfwob/serve-PORT.log
+mdfwob serve status
+mdfwob serve stop
+```
+
+It connects with its own client id (`[ibkr] serve_client_id`, 19), so a `download` (20) runs beside
+it, and it reconnects by itself after Gateway's daily restart. Other processes reach it through a
+named pipe (a Unix socket elsewhere) that only your user can open.
+
 ## Analysis
 
 Seven subcommands analyze the FWOB files mdfwob produces (six below, plus
@@ -494,6 +530,10 @@ downloader, and `--root` (defaulting to the config's `output_dir`, else the
 current directory) bounds every file it will open — symbols resolve to
 `<ROOT>/<SYMBOL>.fwob`, and absolute paths or `..` escapes are refused. Build
 without it via `--no-default-features` (the `mcp` feature is on by default).
+
+With `--live` the server also offers `mdfwob_quote`, `mdfwob_subscribe`, `mdfwob_unsubscribe` and
+`mdfwob_read` ([live data](#live-data)). `mdfwob_read` waits up to 50 seconds for the next event, so an
+agent can follow a market without polling. Without the flag the server uses no network.
 
 ### Library API
 

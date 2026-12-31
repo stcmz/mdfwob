@@ -64,7 +64,10 @@ impl Default for DatabentoConfig {
 pub struct IbkrConfig {
     pub host: String,
     pub port: u16,
+    /// For `download`.
     pub client_id: i32,
+    /// For `serve`: its own, so that a download can run beside it.
+    pub serve_client_id: i32,
     pub reconnect_timeout_seconds: i64,
     /// Seconds a single request may make zero progress (no data or notice) before it is declared
     /// stalled and force-reconnected. Guards against a competing session silently orphaning an
@@ -78,6 +81,7 @@ impl Default for IbkrConfig {
             host: "127.0.0.1".into(),
             port: 4002,
             client_id: 20,
+            serve_client_id: 19,
             reconnect_timeout_seconds: -1,
             stall_timeout_seconds: 60,
         }
@@ -295,6 +299,7 @@ mod tests {
         assert_eq!(config.ibkr.host, "gateway.internal");
         assert_eq!(config.ibkr.port, 7496);
         assert_eq!(config.ibkr.client_id, 42);
+        assert_eq!(config.ibkr.serve_client_id, 19);
         assert_eq!(config.ibkr.reconnect_timeout_seconds, -1);
         assert_eq!(config.ibkr.stall_timeout_seconds, 60);
     }

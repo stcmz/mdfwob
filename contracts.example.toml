@@ -3,6 +3,7 @@
 host = "127.0.0.1" # Host running TWS or IB Gateway.
 port = 4002 # Common defaults: Gateway paper 4002, Gateway live 4001.
 client_id = 20 # Must be unique among API clients connected to this session (bkfwob uses 17 and 18).
+serve_client_id = 19 # Client id of `mdfwob serve`, which can run beside a download.
 reconnect_timeout_seconds = -1 # -1 retries forever; 0 fails immediately; positive values are seconds.
 stall_timeout_seconds = 60 # Abort+retry a request that makes no progress for this many seconds; 0 disables.
 

@@ -1,6 +1,7 @@
 //! The tool surface.
 //!
-//! Seven read-only tools over the same analysis engine the CLI drives. Two things differ from the
+//! Seven read-only tools over the same analysis engine the CLI drives, and four that read live data
+//! when the server was started with `--live`. Two things differ from the
 //! CLI on purpose:
 //!
 //! * **Parameters are named and typed.** The CLI's positional token bag (`items: Vec<String>`,
@@ -18,6 +19,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use jiff::tz::TimeZone;
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{Json, ServerHandler, schemars, tool, tool_handler, tool_router};
@@ -37,10 +39,12 @@ use crate::analysis::resample::BarClock;
 use crate::analysis::session::Session;
 use crate::analysis::stat::stat_file;
 use crate::cli::{INSPECT_SAMPLE, kind_label, parse_bounds, resolve_session, stream_bars};
+use crate::live::Batch;
 use crate::mcp::dto::{
     BarRow, CalcRow, InspectReport, Listing, LsEntry, Series, StatEntry, VerifyReport, finite, iso,
     optional_integer_schema,
 };
+use crate::mcp::live::{FeedParams, Feeds, Live, QuoteParams, Quotes, ReadParams};
 use crate::mcp::root::Root;
 
 /// Rows returned when the caller does not ask for a specific `limit`.
@@ -69,6 +73,25 @@ Row-returning tools cap their output. When a result says `truncated: true`, `row
 recent `returned` of `total` bars — narrow `start`/`end` or widen `interval` for a complete answer.
 
 This server cannot write files or download data.";
+
+/// Added to the instructions under `--live`.
+const LIVE_INSTRUCTIONS: &str = "
+
+Live data from Interactive Brokers is on. `mdfwob_quote` takes a snapshot. To follow a market,
+`mdfwob_subscribe` to trades, quotes or 5-second bars, then call `mdfwob_read` with `after` set to
+the `next` you were last given and `wait_secs` up to 50: it returns as soon as something happens, so
+there is no need to poll quickly. `missed` above 0 means events were dropped before you read them.
+`mdfwob_unsubscribe` when done; feeds use up a limited allowance. Live symbols: `AAPL`, `EUR.USD`
+(forex, quotes only), `ES.202703` (future), `AAPL270115C00200000` (option: root, YYMMDD, C or P,
+strike x 1000 in 8 digits). Live times are UTC. Live data is never written to the archive.";
+
+/// The tools that exist only under `--live`.
+const LIVE_TOOLS: [&str; 4] = [
+    "mdfwob_quote",
+    "mdfwob_subscribe",
+    "mdfwob_unsubscribe",
+    "mdfwob_read",
+];
 
 /// A selection of symbols plus the time window and session to read them under.
 ///
@@ -168,6 +191,8 @@ pub(crate) struct McpServer {
     acfg: AnalysisConfig,
     session: Option<String>,
     tz: Option<String>,
+    live: Option<Live>,
+    router: ToolRouter<Self>,
 }
 
 impl McpServer {
@@ -176,13 +201,32 @@ impl McpServer {
         acfg: AnalysisConfig,
         session: Option<String>,
         tz: Option<String>,
+        live: Option<Live>,
     ) -> Self {
         Self {
             root,
             acfg,
             session,
             tz,
+            router: Self::router(live.is_some()),
+            live,
         }
+    }
+
+    fn router(live: bool) -> ToolRouter<Self> {
+        let mut router = Self::tool_router();
+        if !live {
+            for name in LIVE_TOOLS {
+                router.remove_route(name);
+            }
+        }
+        router
+    }
+
+    fn live(&self) -> Result<Live> {
+        self.live
+            .clone()
+            .context("this server was started without --live")
     }
 
     /// Per-call session/timezone overrides fall back to the server-level ones.
@@ -446,6 +490,62 @@ impl McpServer {
             ContentBlock::image(data, "image/png"),
         ]))
     }
+
+    /// Live snapshots from IB. Only with `--live`.
+    #[tool(
+        description = "Live quote snapshots from Interactive Brokers: bid, ask, last, sizes, \
+                          volume, previous close. Stocks, options, futures and forex. A symbol \
+                          without a quote carries `error`."
+    )]
+    async fn mdfwob_quote(
+        &self,
+        Parameters(params): Parameters<QuoteParams>,
+    ) -> Result<Json<Quotes>, String> {
+        let this = self.clone();
+        blocking(move || this.live()?.quote(&params))
+            .await
+            .map(Json)
+    }
+
+    /// Starts live feeds. Only with `--live`.
+    #[tool(
+        description = "Start live feeds (trades, quotes or 5-second bars) for symbols. Read them \
+                          with mdfwob_read, passing the returned `next` as `after`."
+    )]
+    async fn mdfwob_subscribe(
+        &self,
+        Parameters(params): Parameters<FeedParams>,
+    ) -> Result<Json<Feeds>, String> {
+        let this = self.clone();
+        blocking(move || this.live()?.subscribe(&params))
+            .await
+            .map(Json)
+    }
+
+    /// Stops live feeds. Only with `--live`.
+    #[tool(description = "Stop live feeds started with mdfwob_subscribe.")]
+    async fn mdfwob_unsubscribe(
+        &self,
+        Parameters(params): Parameters<FeedParams>,
+    ) -> Result<Json<Feeds>, String> {
+        let this = self.clone();
+        blocking(move || this.live()?.unsubscribe(&params))
+            .await
+            .map(Json)
+    }
+
+    /// Reads live events. Only with `--live`.
+    #[tool(
+        description = "Live events after number `after`, oldest first. With `wait_secs` it waits \
+                          for the first one instead of returning empty. Continue from `next`."
+    )]
+    async fn mdfwob_read(
+        &self,
+        Parameters(params): Parameters<ReadParams>,
+    ) -> Result<Json<Batch>, String> {
+        let this = self.clone();
+        blocking(move || this.live()?.read(&params)).await.map(Json)
+    }
 }
 
 /// The blocking bodies. Kept off the `#[tool_router]` block so that impl stays a readable index of
@@ -692,7 +792,7 @@ impl McpServer {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.router)]
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -707,7 +807,11 @@ impl ServerHandler for McpServer {
                         "Read-only access to a local FWOB archive of trade ticks and OHLCV bars.",
                     ),
             )
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(if self.live.is_some() {
+                format!("{INSTRUCTIONS}{LIVE_INSTRUCTIONS}")
+            } else {
+                INSTRUCTIONS.to_string()
+            })
     }
 }
 
@@ -715,8 +819,8 @@ impl ServerHandler for McpServer {
 mod tests {
     use super::*;
 
-    fn tool_names() -> Vec<String> {
-        let mut names: Vec<String> = McpServer::tool_router()
+    fn tool_names(live: bool) -> Vec<String> {
+        let mut names: Vec<String> = McpServer::router(live)
             .list_all()
             .into_iter()
             .map(|tool| tool.name.to_string())
@@ -730,7 +834,7 @@ mod tests {
     #[test]
     fn advertises_exactly_the_read_only_tools() {
         assert_eq!(
-            tool_names(),
+            tool_names(false),
             vec![
                 "mdfwob_bars",
                 "mdfwob_calc",
@@ -741,6 +845,15 @@ mod tests {
                 "mdfwob_verify",
             ]
         );
+    }
+
+    #[test]
+    fn live_tools_need_the_flag() {
+        let (without, with) = (tool_names(false), tool_names(true));
+        assert_eq!(with.len(), without.len() + LIVE_TOOLS.len());
+        for name in LIVE_TOOLS {
+            assert!(with.iter().any(|n| n == name), "{name} is not a tool");
+        }
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::io::IsTerminal;
+
 use anyhow::Result;
 use clap::Parser;
 use tracing::error;
@@ -28,6 +30,8 @@ fn main() -> Result<()> {
     // single stray log line desynchronizes the client.
     fmt()
         .with_writer(std::io::stderr)
+        // `serve start` sends stderr to a log file.
+        .with_ansi(std::io::stderr().is_terminal())
         .with_timer(LocalTimer)
         .with_env_filter(EnvFilter::from_default_env().add_directive("mdfwob=info".parse()?))
         .init();

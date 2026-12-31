@@ -10,9 +10,11 @@
 //! ```
 //!
 //! The server is read-only by construction: it exposes no write path, no downloader, and confines
-//! every file it opens to `--root`.
+//! every file it opens to `--root`. It uses no network either, unless `--live` adds the tools that
+//! read live quotes and feeds from IB.
 
 mod dto;
+mod live;
 mod root;
 mod server;
 
@@ -34,7 +36,10 @@ use server::McpServer;
   { \"mcpServers\": { \"mdfwob\": { \"command\": \"mdfwob\", \"args\": [\"mcp\"] } } }
 
 The server reads JSON-RPC on stdin and writes it on stdout; logs go to stderr. Every path it can \
-reach is confined to --root, and it exposes only read-only tools (no download, no file writes)."
+reach is confined to --root, and it exposes only read-only tools (no download, no file writes).
+
+With --live it also offers live quotes and feeds from IB Gateway/TWS (mdfwob_quote, \
+mdfwob_subscribe, mdfwob_unsubscribe, mdfwob_read), through `mdfwob serve` when that is running."
 )]
 pub struct McpArgs {
     /// Directory the server may read. Defaults to the config's output_dir, else the current
@@ -50,13 +55,30 @@ pub struct McpArgs {
     /// Default exchange timezone (IANA name). Default America/New_York.
     #[arg(long)]
     tz: Option<String>,
+    /// Add the live-data tools, which connect to IB Gateway/TWS ([ibkr] in the config).
+    #[arg(long)]
+    live: bool,
+    #[command(flatten)]
+    connection: crate::live::ConnectionArgs,
 }
 
 impl McpArgs {
     pub fn run(self) -> Result<()> {
         let acfg = load_analysis_config(self.config.as_deref())?;
         let root = Root::new(self.root, &acfg)?;
-        let server = McpServer::new(root.clone(), acfg, self.session, self.tz);
+        let live = if self.live {
+            let mut config = match &self.config {
+                Some(path) => crate::config::Config::read(path)
+                    .with_context(|| format!("failed to read config {}", path.display()))?,
+                None => crate::config::Config::default(),
+            }
+            .ibkr;
+            self.connection.apply(&mut config);
+            Some(live::Live::new(config))
+        } else {
+            None
+        };
+        let server = McpServer::new(root.clone(), acfg, self.session, self.tz, live);
 
         // stdout is the transport, so every diagnostic goes to stderr. `tracing` is already
         // configured that way in main; this is a reminder that anything printed to stdout here

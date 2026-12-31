@@ -9,6 +9,7 @@ pub use mdfwob_core::{analysis, tick};
 pub mod cli;
 pub mod config;
 pub mod fwob_options;
+pub mod live;
 
 #[cfg(feature = "mcp")]
 pub mod mcp;

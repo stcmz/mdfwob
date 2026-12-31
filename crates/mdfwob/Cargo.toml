@@ -14,6 +14,12 @@ categories = ["command-line-utilities"]
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
+[target.'cfg(windows)'.dependencies]
+# The pipe's access list is a wide string.
+widestring = "1"
+# Keeps `serve start` from handing its own output pipe to the background process.
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+
 [features]
 default = ["mcp"]
 # `mdfwob mcp`: a read-only Model Context Protocol server on stdio. On by default so
@@ -35,6 +41,8 @@ fwob-core = "1.14"
 fwob-v1 = "1.14"
 fwob-v2 = "1.14"
 ibapi = { version = "6.3", default-features = false, features = ["sync"] }
+# `mdfwob serve`: a named pipe on Windows, a Unix socket elsewhere.
+interprocess = "2.4"
 jiff = "1.1"
 # rmcp's MSRV sits exactly on this workspace's floor (1.88 as of 3.4), so a release that
 # raises it breaks us immediately. Despite the wording this once carried, `"3.1"` is `^3.1` --
