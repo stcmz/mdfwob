@@ -216,32 +216,7 @@ fn classify_recovery(error: &anyhow::Error) -> Option<RecoveryAction> {
         .chain()
         .find_map(|cause| cause.downcast_ref::<IbkrRequestError>())?;
     match &request.failure {
-        // `ConnectionReset`: the socket dropped under a request in flight. `Reconnecting`: ibapi
-        // refused the request unsent because it is reconnecting that socket. Either way ibapi
-        // brings the same client back, so retry on it rather than build a second one.
-        // `UnexpectedEndOfStream` is the reply cut off by that drop.
-        IbkrFailure::Ibapi(
-            ibapi::Error::ConnectionReset
-            | ibapi::Error::Reconnecting
-            | ibapi::Error::UnexpectedEndOfStream,
-        )
-        | IbkrFailure::Orphaned => Some(RecoveryAction::Retry),
-        // ibapi's own deadline for a one-shot (`one_shot_timeout`, set a little past the stall
-        // window) fired before ours: the same wedged request as `Stalled`, recovered the same way.
-        IbkrFailure::Ibapi(ibapi::Error::Timeout) => Some(RecoveryAction::Retry),
-        // A competing-session takeover (10187) is transient and clears when the other session
-        // ends. Retry from the unchanged cursor — without rebuilding the client — instead of
-        // abandoning the symbol, so a brief login elsewhere no longer fails the whole run.
-        IbkrFailure::Ibapi(ibapi::Error::Notice(notice))
-            if is_competing_session_notice(notice.code) =>
-        {
-            Some(RecoveryAction::Retry)
-        }
-        IbkrFailure::Ibapi(ibapi::Error::ConnectionFailed | ibapi::Error::Shutdown) => {
-            Some(RecoveryAction::Reconnect {
-                generation: request.generation,
-            })
-        }
+        IbkrFailure::Orphaned => Some(RecoveryAction::Retry),
         // A stalled request is re-issued on the *existing* client, not reconnected. The socket is
         // typically still alive (it is serving other workers) and the request was orphaned
         // upstream, so a reconnect can't help and — because the live client still holds the
@@ -249,13 +224,40 @@ fn classify_recovery(error: &anyhow::Error) -> Option<RecoveryAction> {
         // genuinely dead, the re-issued request surfaces an `Io` connection-loss error that then
         // routes to Reconnect, by which point the id is free.
         IbkrFailure::Stalled(_) => Some(RecoveryAction::Retry),
+        IbkrFailure::Ibapi(error) => classify_ibapi(error, request.generation),
+        IbkrFailure::Canceled => None,
+    }
+}
+
+fn classify_ibapi(error: &ibapi::Error, generation: u64) -> Option<RecoveryAction> {
+    match error {
+        // ibapi 6.3: a tick reply that failed after some ticks and before its end marker. The
+        // page is incomplete and is re-requested whole, so recover as from the error inside.
+        ibapi::Error::TicksInterrupted(partial) => classify_ibapi(&partial.error, generation),
+        // `ConnectionReset`: the socket dropped under a request in flight. `Reconnecting`: ibapi
+        // refused the request unsent because it is reconnecting that socket. Either way ibapi
+        // brings the same client back, so retry on it rather than build a second one.
+        // `UnexpectedEndOfStream` is the reply cut off by that drop.
+        ibapi::Error::ConnectionReset
+        | ibapi::Error::Reconnecting
+        | ibapi::Error::UnexpectedEndOfStream => Some(RecoveryAction::Retry),
+        // ibapi's own deadline for a one-shot (`one_shot_timeout`, set a little past the stall
+        // window) fired before ours: the same wedged request as `Stalled`, recovered the same way.
+        ibapi::Error::Timeout => Some(RecoveryAction::Retry),
+        // A competing-session takeover (10187) is transient and clears when the other session
+        // ends. Retry from the unchanged cursor — without rebuilding the client — instead of
+        // abandoning the symbol, so a brief login elsewhere no longer fails the whole run.
+        ibapi::Error::Notice(notice) if is_competing_session_notice(notice.code) => {
+            Some(RecoveryAction::Retry)
+        }
+        ibapi::Error::ConnectionFailed | ibapi::Error::Shutdown => {
+            Some(RecoveryAction::Reconnect { generation })
+        }
         // A dropped API socket (os error 10053 / UnexpectedEof) arrives as an I/O error. Rebuild
         // the client and retry rather than abandoning the symbol, so a connection that recovers
         // (or a disclaimer that gets accepted) resumes the download instead of failing the run.
-        IbkrFailure::Ibapi(ibapi::Error::Io(io)) if is_connection_loss(io) => {
-            Some(RecoveryAction::Reconnect {
-                generation: request.generation,
-            })
+        ibapi::Error::Io(io) if is_connection_loss(io) => {
+            Some(RecoveryAction::Reconnect { generation })
         }
         _ => None,
     }
@@ -620,6 +622,32 @@ mod tests {
             let request = IbkrProvider::request_error(IbkrFailure::Ibapi(error), 1);
             assert_eq!(classify_recovery(&request), Some(RecoveryAction::Retry));
         }
+    }
+
+    /// ibapi 6.3's `TicksInterrupted` (a page that failed partway) is recovered as the error
+    /// inside it: a dropped socket retries, a permanent refusal still fails.
+    #[test]
+    fn an_interrupted_tick_page_recovers_as_its_cause() {
+        use ibapi::market_data::historical::{HistoricalTickRows, TicksInterruptedError};
+        let interrupted = |error| {
+            ibapi::Error::TicksInterrupted(Box::new(TicksInterruptedError {
+                error,
+                ticks: HistoricalTickRows::Trades(Vec::new()),
+            }))
+        };
+        let reset = IbkrProvider::request_error(
+            IbkrFailure::Ibapi(interrupted(ibapi::Error::ConnectionReset)),
+            1,
+        );
+        assert_eq!(classify_recovery(&reset), Some(RecoveryAction::Retry));
+        let refused = IbkrProvider::request_error(
+            IbkrFailure::Ibapi(interrupted(ibapi::Error::Notice(notice(
+                200,
+                "No security definition has been found",
+            )))),
+            1,
+        );
+        assert_eq!(classify_recovery(&refused), None);
     }
 
     /// Builds a minimal TWS notice for classification tests (no wire timestamp or reject JSON).
