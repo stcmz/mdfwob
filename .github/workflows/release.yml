@@ -82,6 +82,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      # CI covers Linux only, so this is where the other platforms are tested.
+      - if: runner.os != 'Linux'
+        run: cargo test --all-features --locked
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package binary
         shell: pwsh
@@ -113,7 +116,8 @@ jobs:
 
   publish-crates:
     name: Publish crates.io
-    needs: validate
+    # A published version cannot be replaced, so every platform must pass first.
+    needs: [validate, build]
     runs-on: ubuntu-latest
     environment: crates-io
     env:
